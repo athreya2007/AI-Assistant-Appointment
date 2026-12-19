@@ -1,0 +1,8 @@
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+chroma_db/
+appointments.db
