@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import AsyncGenerator
 import os
 from pathlib import Path
 import sys
@@ -11,7 +12,7 @@ import uuid
 from dotenv import load_dotenv
 from groq import BadRequestError
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -113,16 +114,12 @@ def build_agent(
     )
 
 
-def build_voice_graph(model_name: str | None = None):
-    """Build a stateless LangGraph instance for LiveKit (AgentSession manages chat_ctx)."""
-    return build_agent(model_name=model_name, use_checkpointer=False)
-
-
 def _build_turn_messages(
     agent,
     config: dict,
     user_text: str,
     include_opening_greeting: bool,
+    extra_system_context: str | None = None,
 ) -> list:
     """Build input messages for a turn, avoiding duplicate entries on retries."""
     existing_messages = []
@@ -135,6 +132,9 @@ def _build_turn_messages(
     messages = []
     if include_opening_greeting and not existing_messages:
         messages.append(AIMessage(content=OPENING_GREETING))
+
+    if extra_system_context:
+        messages.append(SystemMessage(content=extra_system_context))
 
     last_msg = existing_messages[-1] if existing_messages else None
     already_appended = (
@@ -150,10 +150,13 @@ def run_turn(
     user_text: str,
     thread_id: str,
     include_opening_greeting: bool = False,
+    extra_system_context: str | None = None,
 ) -> str:
     """Send a single user turn to the agent, retrying with fallback models on tool_use_failed."""
     config = {"configurable": {"thread_id": thread_id}}
-    messages = _build_turn_messages(agent, config, user_text, include_opening_greeting)
+    messages = _build_turn_messages(
+        agent, config, user_text, include_opening_greeting, extra_system_context
+    )
 
     try:
         result = agent.invoke({"messages": messages}, config=config)
@@ -171,7 +174,11 @@ def run_turn(
                     checkpointer=shared_checkpointer,
                 )
                 retry_messages = _build_turn_messages(
-                    fallback_agent, config, user_text, include_opening_greeting
+                    fallback_agent,
+                    config,
+                    user_text,
+                    include_opening_greeting,
+                    extra_system_context,
                 )
                 result = fallback_agent.invoke({"messages": retry_messages}, config=config)
                 return _extract_reply_text(result["messages"][-1])
@@ -180,6 +187,115 @@ def run_turn(
                     raise
                 last_exc = retry_exc
         raise last_exc
+
+
+async def arun_turn(
+    agent,
+    user_text: str,
+    thread_id: str,
+    include_opening_greeting: bool = False,
+    extra_system_context: str | None = None,
+) -> str:
+    """Async version of ``run_turn`` for server integrations such as TAC SMS/chat."""
+    config = {"configurable": {"thread_id": thread_id}}
+    messages = _build_turn_messages(
+        agent, config, user_text, include_opening_greeting, extra_system_context
+    )
+
+    try:
+        result = await agent.ainvoke({"messages": messages}, config=config)
+        return _extract_reply_text(result["messages"][-1])
+    except BadRequestError as exc:
+        if "tool_use_failed" not in str(exc):
+            raise
+
+        shared_checkpointer = getattr(agent, "checkpointer", None) or InMemorySaver()
+        last_exc: Exception = exc
+        for fallback_model in FALLBACK_MODELS:
+            try:
+                fallback_agent = build_agent(
+                    model_name=fallback_model,
+                    checkpointer=shared_checkpointer,
+                )
+                retry_messages = _build_turn_messages(
+                    fallback_agent,
+                    config,
+                    user_text,
+                    include_opening_greeting,
+                    extra_system_context,
+                )
+                result = await fallback_agent.ainvoke({"messages": retry_messages}, config=config)
+                return _extract_reply_text(result["messages"][-1])
+            except BadRequestError as retry_exc:
+                if "tool_use_failed" not in str(retry_exc):
+                    raise
+                last_exc = retry_exc
+        raise last_exc
+
+
+async def astream_turn(
+    agent,
+    user_text: str,
+    thread_id: str,
+    include_opening_greeting: bool = False,
+    extra_system_context: str | None = None,
+) -> AsyncGenerator[str, None]:
+    """Stream spoken assistant text tokens while filtering out tool calls/outputs."""
+    config = {"configurable": {"thread_id": thread_id}}
+    messages = _build_turn_messages(
+        agent, config, user_text, include_opening_greeting, extra_system_context
+    )
+
+    async def _stream_from(active_agent, turn_messages: list) -> AsyncGenerator[str, None]:
+        async for item in active_agent.astream(
+            {"messages": turn_messages}, config=config, stream_mode="messages"
+        ):
+            if not (isinstance(item, tuple) and len(item) == 2):
+                continue
+            msg, meta = item
+            if meta.get("langgraph_node") != "model":
+                continue
+            if not isinstance(msg, AIMessageChunk):
+                continue
+            if getattr(msg, "tool_call_chunks", None):
+                continue
+            if isinstance(msg.content, str) and msg.content:
+                yield msg.content
+
+    yielded_any = False
+    try:
+        async for token in _stream_from(agent, messages):
+            yielded_any = True
+            yield token
+        return
+    except BadRequestError as exc:
+        if yielded_any or "tool_use_failed" not in str(exc):
+            raise
+
+    shared_checkpointer = getattr(agent, "checkpointer", None) or InMemorySaver()
+    last_exc: Exception = exc
+    for fallback_model in FALLBACK_MODELS:
+        try:
+            fallback_agent = build_agent(
+                model_name=fallback_model,
+                checkpointer=shared_checkpointer,
+            )
+            retry_messages = _build_turn_messages(
+                fallback_agent,
+                config,
+                user_text,
+                include_opening_greeting,
+                extra_system_context,
+            )
+            async for token in _stream_from(fallback_agent, retry_messages):
+                yielded_any = True
+                yield token
+            return
+        except BadRequestError as retry_exc:
+            if yielded_any or "tool_use_failed" not in str(retry_exc):
+                raise
+            last_exc = retry_exc
+    raise last_exc
 
 
 def run_cli(model_name: str | None = None, single_message: str | None = None) -> None:
